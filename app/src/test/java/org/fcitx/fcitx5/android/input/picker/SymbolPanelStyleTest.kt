@@ -2,25 +2,32 @@
 package org.fcitx.fcitx5.android.input.picker
 
 import android.app.Activity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.view.descendants
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import org.fcitx.fcitx5.android.FcitxApplication
+import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.keyboard.KeyActionListener
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction
 import org.fcitx.fcitx5.android.input.popup.PopupActionListener
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.editor.EditorApplicationShadow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import splitties.dimensions.dp
 
 /**
  * 钉住符号面板风格的两个要点：
@@ -38,15 +45,21 @@ import org.robolectric.annotation.Config
 @Config(sdk = [28], application = FcitxApplication::class, shadows = [EditorApplicationShadow::class])
 class SymbolPanelStyleTest {
 
-    private fun panel(activity: Activity) = SymbolPanelUi(
+    private fun panel(
+        activity: Activity,
+        catalog: SymbolCatalogType = SymbolCatalogType.Symbols,
+        actions: (KeyAction) -> Unit = {},
+        search: (SymbolPanelUi) -> Unit = {}
+    ) = SymbolPanelUi(
         ctx = activity,
         theme = ThemeManager.DefaultTheme,
-        catalogType = SymbolCatalogType.Symbols,
-        columns = 6,
+        catalogType = catalog,
+        columns = if (catalog == SymbolCatalogType.Kaomoji) 1 else 6,
         textSize = 14f,
         policy = DefaultPickerPolicy(),
-        keyActionListener = KeyActionListener { _, _ -> },
-        popupActionListener = PopupActionListener { }
+        keyActionListener = KeyActionListener { action, _ -> actions(action) },
+        popupActionListener = PopupActionListener { },
+        onSearchRequested = search
     )
 
     /**
@@ -68,6 +81,19 @@ class SymbolPanelStyleTest {
             .filterIsInstance<RecyclerView>()
             .first { it.layoutManager is GridLayoutManager }
             .adapter!!.itemCount
+
+    private fun layout(panel: SymbolPanelUi, widthDp: Int, heightDp: Int = 260) {
+        val width = panel.ctx.dp(widthDp)
+        val height = panel.ctx.dp(heightDp)
+        // The responsive emoji grid requests a second layout when its span count changes.
+        repeat(2) {
+            panel.root.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+            )
+            panel.root.layout(0, 0, width, height)
+        }
+    }
 
     @Test fun unchangedRefreshDoesNotFilterTheCatalogAgain() {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
@@ -137,6 +163,17 @@ class SymbolPanelStyleTest {
                 gridItemCount(panel)
             )
 
+            pref.setValue(SymbolPanelStyle.Swan)
+            panel.refresh()
+            layout(panel, 320)
+            val groupBar = (panel.root as ViewGroup).descendants.filterIsInstance<RecyclerView>()
+                .single { it.layoutManager !is GridLayoutManager }
+            val grid = (panel.root as ViewGroup).descendants.filterIsInstance<RecyclerView>()
+                .single { it.layoutManager is GridLayoutManager }
+            assertEquals(LinearLayoutManager.HORIZONTAL, (groupBar.layoutManager as LinearLayoutManager).orientation)
+            assertTrue(grid.top > (groupBar.parent as View).top)
+            assertEquals(gridCountBefore, grid.adapter!!.itemCount)
+
             // 再切回去也要能恢复
             pref.setValue(SymbolPanelStyle.Sidebar)
             panel.refresh()
@@ -146,6 +183,59 @@ class SymbolPanelStyleTest {
             )
         } finally {
             pref.setValue(previous)
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun swanEmojiHasRecentTabSearchAndAnAdaptiveGrid() {
+        val preference = AppPrefs.getInstance().symbols.symbolPanelStyle
+        val previous = preference.getValue()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            preference.setValue(SymbolPanelStyle.Swan)
+            val actions = mutableListOf<KeyAction>()
+            var searchPanel: SymbolPanelUi? = null
+            val activity = controller.get()
+            val panel = panel(activity, SymbolCatalogType.Emoji, { actions.add(it) }) { searchPanel = it }
+            activity.setContentView(panel.root)
+            layout(panel, 320)
+            val root = panel.root as ViewGroup
+            val grid = root.descendants.filterIsInstance<RecyclerView>().single { it.layoutManager is GridLayoutManager }
+            val columns = grid.layoutManager as GridLayoutManager
+            assertEquals(8, columns.spanCount)
+            assertEquals(columns.spanCount, columns.spanSizeLookup.getSpanSize(0))
+            val tab = root.descendants.filterIsInstance<RecyclerView>().single { it !== grid }.getChildAt(0) as TextView
+            assertEquals("🕘", tab.text.toString())
+            assertEquals(activity.getString(R.string.symbol_panel_recent), tab.contentDescription)
+
+            val switch = root.descendants.filterIsInstance<TextView>()
+                .single { it.contentDescription == activity.getString(R.string.symbol_panel_kaomoji) }
+            switch.performClick()
+            assertEquals(listOf(KeyAction.PickerSwitchAction(PickerWindow.Key.Kaomoji)), actions)
+            val searchButton = root.descendants.filterIsInstance<TextView>()
+                .single { it.text.toString() == activity.getString(R.string.symbol_panel_search_emoji) }
+            searchButton.performClick()
+            assertSame(panel, searchPanel)
+
+            layout(panel, 540)
+            assertEquals(14, columns.spanCount)
+            layout(panel, 180, 100)
+            assertEquals(4, columns.spanCount)
+            assertTrue(grid.height >= activity.dp(44))
+            assertTrue(searchButton.width >= activity.dp(32))
+            assertEquals(activity.getString(R.string.symbol_panel_search_emoji), searchButton.contentDescription)
+            assertTrue(searchButton.text.isEmpty())
+            assertTrue(searchButton.compoundDrawablesRelative.first() != null)
+            searchButton.performClick()
+            assertSame(panel, searchPanel)
+
+            val kaomoji = panel(activity, SymbolCatalogType.Kaomoji)
+            val gridLayout = (kaomoji.root as ViewGroup).descendants.filterIsInstance<RecyclerView>()
+                .mapNotNull { it.layoutManager as? GridLayoutManager }.single()
+            assertEquals(3, gridLayout.spanCount)
+        } finally {
+            preference.setValue(previous)
+            controller.pause().stop().destroy()
         }
     }
 }
