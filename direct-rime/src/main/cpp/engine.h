@@ -119,6 +119,7 @@ private:
     void clearSession();
     void bindSession(bool noLearning, bool reuse);
     void configureLog(bool enable);
+    void logEngineEvent(bool failed, const char* message) const noexcept;
     void initialize(bool fullCheck);
     void acceptUsableDeployment();
     bool deploymentUsable();

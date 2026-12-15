@@ -428,7 +428,7 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
             // A few clocks/counters per binding remain enabled in ordinary builds. Per-key
             // CPU/fault/I/O instrumentation is still restricted to INPUT_DIAGNOSTICS builds.
             "ready=${result.ready} usable=$usable direct=${forwardsKeysDirectly()} no_schema=${schemaAbsent()} no_learning=$noLearning" +
-                " created=${after[0] - before[0]} reused=${after[1] - before[1]}" +
+                " gate=${result.gate} created=${after[0] - before[0]} reused=${after[1] - before[1]}" +
                 " native_begin_us=${(beginDone - beginAt) / 1000}" +
                 " publish_us=${(publishDone - publishAt) / 1000}" +
                 if (beginTiming != null) " ${nativeTiming(beginTiming)}" else ""
@@ -844,8 +844,19 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
     private suspend fun maintain(refreshAfterOperation: Boolean = true, operation: () -> Unit) =
         maintenanceCoordinator.run(refreshAfterOperation, operation)
     private suspend fun redeploy() = maintain {
-        if (started) check(Native.deploy()) { "部署失败，请检查方案文件后重新部署" }
-        else restartNative()
+        val mode = if (started) "full_check" else "restart"
+        Logx.i(LogTag.RimeLifecycle, "redeploy result=start mode=$mode")
+        try {
+            if (started) check(Native.deploy()) { "部署失败，请检查方案文件后重新部署" }
+            else restartNative()
+            Logx.i(LogTag.RimeLifecycle, "redeploy result=success mode=$mode")
+        } catch (e: CancellationException) {
+            Logx.i(LogTag.RimeLifecycle, "redeploy result=cancelled mode=$mode")
+            throw e
+        } catch (e: Exception) {
+            Logx.e(LogTag.RimeLifecycle, "redeploy result=failure mode=$mode", e)
+            throw e
+        }
     }
     private suspend fun synchronize() = maintain { check(Native.sync()) { "用户词典同步失败" } }
 

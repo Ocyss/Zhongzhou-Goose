@@ -3,6 +3,7 @@
 #include <cstring>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -611,6 +612,14 @@ void Engine::configureLog(bool enable) {
 void Engine::owner() const {
     if (owner_ != std::this_thread::get_id()) throw std::logic_error("librime thread owner violated");
 }
+void Engine::logEngineEvent(bool failed, const char* message) const noexcept {
+#ifdef DIRECT_RIME_HAS_LOG_HANDLER
+    if (log_.write) log_.write(failed ? RIME_LOG_ERROR : RIME_LOG_INFO, message);
+#else
+    (void)failed;
+    (void)message;
+#endif
+}
 void Engine::notification(void* context, RimeSessionId, const char* type, const char* value) {
     // librime can call this from its maintenance thread. Do not touch JNI/session state.
     auto* engine = static_cast<Engine*>(context);
@@ -632,7 +641,6 @@ void Engine::notification(void* context, RimeSessionId, const char* type, const 
         }
     }
     if (std::strcmp(type, "deploy") == 0) {
-        auto* engine = static_cast<Engine*>(context);
         const bool failure = std::strcmp(value, "failure") == 0;
         const bool success = std::strcmp(value, "success") == 0;
         const bool start = std::strcmp(value, "start") == 0;
@@ -650,6 +658,9 @@ void Engine::notification(void* context, RimeSessionId, const char* type, const 
                 engine->syncResult_.compare_exchange_strong(expected, SyncResult::Waiting);
             }
         }
+        if (failure) engine->logEngineEvent(true, "deploy_notification result=failure");
+        else if (success) engine->logEngineEvent(false, "deploy_notification result=success");
+        else if (start) engine->logEngineEvent(false, "deploy_notification result=start");
     }
 }
 void Engine::start(const std::string& shared, const std::string& user,
@@ -675,7 +686,7 @@ void Engine::initialize(bool fullCheck) {
     invalidateStatusCache();
     deployFailed_.store(false);
     deployDegraded_.store(false);
-    if (fullCheck) {
+    if (fullCheck) try {
         // Rime's compiler compares source mtimes with one-second resolution.
         // Explicit redeploy must also rebuild edits copied with unchanged times.
         // Invalidate only generated YAML with a corresponding source; retain
@@ -688,6 +699,13 @@ void Engine::initialize(bool fullCheck) {
             if (fs::is_regular_file(fs::path(user_) / name) || fs::is_regular_file(fs::path(shared_) / name))
                 fs::remove(entry.path()); // Unlink a symlink, never follow it to delete its target.
         }
+    } catch (const std::filesystem::filesystem_error& e) {
+        char message[128];
+        std::snprintf(message, sizeof(message),
+                      "deploy_prepare result=failure reason=invalidate_generated_yaml error_code=%d",
+                      e.code().value());
+        logEngineEvent(true, message);
+        throw;
     }
     RimeTraits traits{}; RIME_STRUCT_INIT(RimeTraits, traits);
     traits.shared_data_dir = shared_.c_str(); traits.user_data_dir = user_.c_str();
@@ -713,7 +731,10 @@ void Engine::initialize(bool fullCheck) {
       api_->join_maintenance_thread();
       // A forced check returning false failed before the deploy thread started
       // (e.g. installation_update), so no failure notification will arrive.
-      if (fullCheck && !launched) deployFailed_.store(true); }
+      if (fullCheck && !launched) {
+          deployFailed_.store(true);
+          logEngineEvent(true, "deploy_maintenance result=failure reason=start_maintenance_returned_false");
+      } }
 }
 void Engine::stop() {
     owner();
@@ -771,6 +792,7 @@ void Engine::bindSession(bool noLearning, bool reuse) {
             Trace createTrace("rime.direct.create_session");
             session_ = api_->create_session();
             if (session_) ++sessionsCreated_;
+            else logEngineEvent(true, "bind_session result=failure reason=create_session_returned_zero");
         }
     }
     if (!session_) return;
@@ -1233,13 +1255,26 @@ bool Engine::deploymentUsable() {
     // failed task is downgraded to a warning only when both the workspace manifest and the
     // first (initially active) schema's compiled output are present and non-empty.
     std::error_code ec;
+    const auto reject = [&](const char* reason) {
+        char message[160];
+        std::snprintf(message, sizeof(message), "deploy_validate result=failure reason=%s error_code=%d",
+                      reason, ec.value());
+        logEngineEvent(true, message);
+        return false;
+    };
+    const auto hasContent = [&](const std::filesystem::path& file) {
+        if (!std::filesystem::is_regular_file(file, ec)) return false;
+        const auto size = std::filesystem::file_size(file, ec);
+        return !ec && size > 0;
+    };
     const auto build = std::filesystem::path(user_) / "build";
-    if (!std::filesystem::is_regular_file(build / "default.yaml", ec)) return false;
-    if (!api_ || !started_ || api_->is_maintenance_mode()) return false;
+    if (!std::filesystem::is_regular_file(build / "default.yaml", ec)) return reject("compiled_default_unavailable");
+    if (!api_ || !started_) return reject("engine_not_started");
+    if (api_->is_maintenance_mode()) return reject("engine_in_maintenance");
     RimeSchemaList list{};
-    if (!api_->get_schema_list(&list)) return false;
+    if (!api_->get_schema_list(&list)) return reject("schema_list_unreadable");
     ScopeExit cleanup([&] { api_->free_schema_list(&list); });
-    if (list.size == 0) return false;
+    if (list.size == 0) return reject("schema_list_empty");
     // The active schema is not necessarily the first entry: librime restores the previously
     // selected schema (unless fixed ordering is enabled). Inspect the same one a new session
     // would activate so a usable schema is not rejected because an unused sibling is partial.
@@ -1247,10 +1282,9 @@ bool Engine::deploymentUsable() {
     // Never join a schema id containing separators or traversal segments to the build path.
     if (schema.empty() || schema == "." || schema == ".." ||
         schema.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos)
-        return false;
+        return reject("active_schema_id_invalid");
     const auto compiled = build / (schema + ".schema.yaml");
-    if (!std::filesystem::is_regular_file(compiled, ec) ||
-        std::filesystem::file_size(compiled, ec) == 0) return false;
+    if (!hasContent(compiled)) return reject("compiled_schema_unavailable");
     // A compiled schema YAML appears before its dictionaries finish compiling. EVO can write
     // it and then fail on the dictionary unit, so also require the active schema's main
     // dictionary table, mirroring what the first keystroke needs.
@@ -1258,14 +1292,13 @@ bool Engine::deploymentUsable() {
         RIME_API_AVAILABLE(api_, config_get_string) && RIME_API_AVAILABLE(api_, config_close);
     if (!configReadable) return true;
     RimeConfig config{};
-    if (!api_->schema_open(schema.c_str(), &config)) return false;
+    if (!api_->schema_open(schema.c_str(), &config)) return reject("compiled_schema_open_failed");
     ScopeExit close([&] { api_->config_close(&config); });
     std::string dict;
     if (!readConfigString(api_, &config, "translator/dictionary", dict) || !safeComponent(dict))
-        return false;
+        return reject("translator_dictionary_invalid");
     const auto table = build / (dict + ".table.bin");
-    if (!std::filesystem::is_regular_file(table, ec) ||
-        std::filesystem::file_size(table, ec) == 0) return false;
+    if (!hasContent(table)) return reject("dictionary_table_unavailable");
     // The compiler writes the table before the prism. A failure in the prism stage leaves a
     // non-empty table behind, but Dictionary::Load needs both. Resolve the same resource name
     // DictionaryComponent uses: translator/prism, translator/prisms, the input_types group,
@@ -1275,18 +1308,18 @@ bool Engine::deploymentUsable() {
         RIME_API_AVAILABLE(api_, config_end) && RIME_API_AVAILABLE(api_, config_list_size);
     if (prismResolvable) {
         PrismConfig prism;
-        if (!prism.load(api_, &config, "translator")) return false;
+        if (!prism.load(api_, &config, "translator")) return reject("translator_prism_invalid");
         std::string prismName = prism.name;
         if (!prism.selections.empty()) {
             auto choice = prism.selections.front();
             if (prism.followsInputTypes) {
                 InputTypesConfig types;
-                if (!types.load(api_, &config)) return false;
+                if (!types.load(api_, &config)) return reject("input_types_invalid");
                 const std::string option = types.initialOption();
                 const auto found = std::find_if(
                     prism.selections.begin(), prism.selections.end(),
                     [&](const InputTypesConfig::Selection& item) { return item.option == option; });
-                if (found == prism.selections.end()) return false;
+                if (found == prism.selections.end()) return reject("input_type_prism_not_configured");
                 choice = *found;
             }
             prismName = choice.name;
@@ -1300,10 +1333,9 @@ bool Engine::deploymentUsable() {
         } else {
             prismName = resolvePrismName(api_, &config, build, dict, prismName);
         }
-        if (!safeComponent(prismName)) return false;
+        if (!safeComponent(prismName)) return reject("prism_name_invalid");
         const auto compiledPrism = build / (prismName + ".prism.bin");
-        return std::filesystem::is_regular_file(compiledPrism, ec) &&
-               std::filesystem::file_size(compiledPrism, ec) > 0;
+        return hasContent(compiledPrism) || reject("compiled_prism_unavailable");
     }
     // Older imported engines expose no map/list iteration. Keep the previous conservative
     // check there instead of treating every scheme as usable.
@@ -1316,11 +1348,10 @@ bool Engine::deploymentUsable() {
         return 1;
     };
     const int resetType = appendType("input_types/reset");
-    if (resetType < 0) return false;
-    if (resetType == 0 && appendType("input_types/enabled/@0") < 0) return false;
+    if (resetType < 0 || (resetType == 0 && appendType("input_types/enabled/@0") < 0))
+        return reject("input_type_name_invalid");
     const auto compiledPrism = build / (prism + ".prism.bin");
-    return std::filesystem::is_regular_file(compiledPrism, ec) &&
-           std::filesystem::file_size(compiledPrism, ec) > 0;
+    return hasContent(compiledPrism) || reject("compiled_prism_unavailable");
 }
 void Engine::acceptUsableDeployment() {
     if (!deployFailed_.load() || !deploymentUsable()) return;
@@ -1328,6 +1359,7 @@ void Engine::acceptUsableDeployment() {
     // plan unusable. The warning state is queryable by the frontend for its UI.
     deployFailed_.store(false);
     deployDegraded_.store(true);
+    logEngineEvent(false, "deploy_validate result=degraded reason=active_schema_usable");
 }
 std::vector<std::string> Engine::schemas() {
     owner();
@@ -1856,7 +1888,10 @@ bool Engine::sync() {
         // process-wide setup and avoid a forced schema rebuild on every sync.
         stop();
         initialize(false);
-        if (deployFailed_.load()) return false;
+        if (deployFailed_.load()) {
+            logEngineEvent(true, "user_sync result=failure reason=initialize_failed");
+            return false;
+        }
         syncResult_.store(SyncResult::Waiting);
         const bool launched = api_->sync_user_data();
         // RimeSyncUserData cleans up every native session before launching work.
@@ -1865,11 +1900,14 @@ bool Engine::sync() {
         const bool succeeded = launched && syncResult_.load() == SyncResult::Succeeded;
         syncResult_.store(SyncResult::Idle);
         deployFailed_.store(!succeeded);
+        if (!launched) logEngineEvent(true, "user_sync result=failure reason=sync_user_data_returned_false");
+        else if (!succeeded) logEngineEvent(true, "user_sync result=failure reason=no_successful_completion");
         return succeeded;
     } catch (...) {
         syncResult_.store(SyncResult::Idle);
         deployFailed_.store(true);
         active_ = false;
+        logEngineEvent(true, "user_sync result=failure reason=exception");
         throw;
     }
 }

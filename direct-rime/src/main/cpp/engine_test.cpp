@@ -611,6 +611,14 @@ void testEngineLogLevel() {
     logged.end(2);
     handler(context, RIME_LOG_ERROR, "engine.cc", 5, "idle error");
     CHECK(records.size() == 4 && records.back().second == "idle error");
+    records.clear();
+    f.failLaunch = true;
+    CHECK(!logged.deploy());
+    CHECK(records.size() == 2);
+    CHECK(records[0].first == RIME_LOG_ERROR);
+    CHECK(records[0].second == "deploy_maintenance result=failure reason=start_maintenance_returned_false");
+    CHECK(records[1].first == RIME_LOG_ERROR);
+    CHECK(records[1].second.find("deploy_validate result=failure reason=compiled_default_unavailable ") == 0);
     logged.stop(); CHECK(!handler && !context);
 #endif
 }
