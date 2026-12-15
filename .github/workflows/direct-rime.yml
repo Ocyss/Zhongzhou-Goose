@@ -1,5 +1,8 @@
 name: Direct Rime CI
 on:
+  push:
+    branches: ['codex/rime-deploy-diagnostics']
+    paths: ['app/**', 'direct-rime/**', '.github/workflows/direct-rime.yml']
   workflow_dispatch:
     inputs:
       scope:
@@ -25,7 +28,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   prototype:
-    if: inputs.prototype || inputs.scope == 'all'
+    if: github.event_name == 'push' || inputs.prototype || inputs.scope == 'all'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -105,10 +108,9 @@ jobs:
           path: |
             direct-rime/build/reports/androidTests/
             direct-rime/build/outputs/androidTest-results/connected/
-  # PR CI already runs the app build, full JVM suite and APK audits. Keep this
-  # job for manual end-to-end diagnostics only.
+  # Publish an installable APK for diagnostics on the fork and for manual runs.
   frontend:
-    if: inputs.scope == 'all'
+    if: github.event_name == 'push' || inputs.scope == 'all'
     name: Full frontend ARM64 APK
     runs-on: ubuntu-22.04
     steps:
@@ -129,6 +131,8 @@ jobs:
           test ! -f lib/fcitx5/src/main/cpp/fcitx5/CMakeLists.txt
           test ! -f plugin/rime/src/main/cpp/fcitx5-rime/CMakeLists.txt
       - uses: gradle/actions/setup-gradle@v6
+      - name: Prepare pinned NDK before configuring the app
+        run: python3 tools/prepare-ci-ndk.py
       - name: Build the original UI on direct librime and run JVM tests
         run: |
           ./gradlew -PbuildABI=arm64-v8a :app:assembleFxDebug :app:testFxDebugUnitTest
